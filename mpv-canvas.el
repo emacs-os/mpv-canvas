@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Adam Schaefers
 
 ;; Author: Adam Schaefers
-;; Version: 0.1.0
+;; Version: 0.2.0
 ;; Package-Requires: ((emacs "27.1"))
 ;; Keywords: multimedia, video
 ;; URL: https://github.com/emacs-os/mpv-canvas
@@ -47,6 +47,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'subr-x)
 
 (defgroup mpv-canvas nil
   "Play video with mpv inside an Emacs buffer."
@@ -75,6 +76,26 @@ to nil to leave all mouse keys to mpv and input.conf.  Double-clicking
 the video toggles fullscreen regardless."
   :type '(alist :key-type string :value-type string))
 
+(defcustom mpv-canvas-ytdl-format "bestvideo[height<=?1080]+bestaudio/best"
+  "yt-dlp format for videos on web pages, or nil to leave it to mpv.
+Frames are drawn in software, so the default stops at 1080p: 4K costs
+four times as much for a picture shown in a window.  The value uses
+yt-dlp's format syntax and wins over ytdl-format in mpv.conf; nil keeps
+mpv.conf's, or mpv's own default (the best there is)."
+  :type '(choice (string :tag "yt-dlp format")
+                 (const :tag "mpv.conf or mpv's default" nil)))
+
+(defcustom mpv-canvas-ytdl-options nil
+  "Options for yt-dlp, an alist of (OPTION . VALUE) strings.
+Whenever mpv runs yt-dlp for a web page, each is passed on as
+--OPTION=VALUE, or as --OPTION when VALUE is empty.  For example:
+
+  ((\"cookies-from-browser\" . \"firefox\")
+   (\"sub-langs\" . \"en.*\"))
+
+They are added to any ytdl-raw-options in mpv.conf."
+  :type '(alist :key-type string :value-type string))
+
 (defconst mpv-canvas--base-options
   '(("config" . "yes")                  ; read mpv.conf, input.conf, scripts
     ("input-default-bindings" . "yes")  ; mpv's usual keys
@@ -101,6 +122,7 @@ the video toggles fullscreen regardless."
 (declare-function mpv-canvas--observe "mpv-canvas-module")
 (declare-function mpv-canvas--destroy "mpv-canvas-module")
 (declare-function mpv-canvas--module-version "mpv-canvas-module")
+(declare-function dired-get-filename "dired" (&optional localp no-error-if-not-filep))
 
 (defun mpv-canvas--source-dir ()
   "Return the directory holding the module source.
@@ -210,6 +232,8 @@ or the tools to build it (make, pkg-config and libmpv)."
   "One mpv instance shown in one buffer."
   handle buffer process canvas (canvas-count 0) on-exit title
   paused time duration exited
+  ;; What was asked to play: a list of files, or a playlist file.
+  source
   ;; While fullscreen: (WINDOW-CONFIGURATION . FRAME-FULLSCREEN-PARAMETER)
   ;; to restore afterwards.
   fullscreen)
@@ -299,7 +323,24 @@ the old one is flushed from the image cache so it can be freed."
           (mpv-canvas--update-buffer-name player))
          ("fullscreen" (mpv-canvas--set-fullscreen player data)))
        (force-mode-line-update)))
+    ("end-file"
+     ;; Without this a file or URL that fails to load just closes the
+     ;; buffer, and the reason is lost.
+     (when (equal (plist-get event :reason) "error")
+       (message "mpv-canvas: could not play %s (%s)"
+                (mpv-canvas--failed-name player)
+                (plist-get event :error))))
     ("shutdown" (mpv-canvas--finish player))))
+
+(defun mpv-canvas--failed-name (player)
+  "Return a name for what PLAYER failed to play, for an error message.
+A single file or URL names itself, without its query string, which may
+hold a token; a playlist goes by its title."
+  (let ((source (mpv-canvas-player-source player)))
+    (cond ((stringp source) (abbreviate-file-name source))
+          ((and (consp source) (null (cdr source)))
+           (mpv-canvas--safe-title (car source)))
+          (t (or (mpv-canvas-player-title player) "the playlist")))))
 
 (defun mpv-canvas--wakeup (player &optional force)
   "Render PLAYER's pending frame and handle its events.
@@ -426,6 +467,7 @@ playback ends.  DISPLAY-FUNCTION shows the new buffer.  Return the
                   (append mpv-canvas--base-options mpv-canvas-options options)))
          (buf (generate-new-buffer "*mpv*"))
          (player (mpv-canvas--make-player :handle handle :buffer buf
+                                          :source (or playlist files)
                                           :on-exit on-exit)))
     (condition-case err
         (mpv-canvas--start player files playlist display-function)
@@ -457,6 +499,7 @@ playback ends.  DISPLAY-FUNCTION shows the new buffer.  Return the
     (pcase-dolist (`(,key . ,command) mpv-canvas-mouse-bindings)
       (mpv-canvas-command player "keybind" key command))
     (mpv-canvas--attach handle (mpv-canvas-player-process player))
+    (mpv-canvas--apply-ytdl player)
     (if playlist
         (mpv-canvas-command player "loadlist" (expand-file-name playlist))
       (dolist (file files)
@@ -465,13 +508,58 @@ playback ends.  DISPLAY-FUNCTION shows the new buffer.  Return the
     (when (eql 0 (mpv-canvas-get-property player "playlist-count"))
       (user-error "mpv-canvas: nothing to play"))))
 
+(defun mpv-canvas--apply-ytdl (player)
+  "Hand `mpv-canvas-ytdl-format' and `mpv-canvas-ytdl-options' to PLAYER.
+They are set once mpv has started, so they win over mpv.conf."
+  (when mpv-canvas-ytdl-format
+    (mpv-canvas-set-property player "ytdl-format" mpv-canvas-ytdl-format))
+  (pcase-dolist (`(,option . ,value) mpv-canvas-ytdl-options)
+    ;; One pair at a time, so a value may contain commas.
+    (mpv-canvas-command player "change-list" "ytdl-raw-options" "append"
+                        (concat option "=" value))))
+
+(defun mpv-canvas--url-p (string)
+  "Return t if STRING is a URL."
+  (and (string-match-p "\\`[a-z][a-z0-9+.-]*://[^[:space:]]+\\'" string) t))
+
+(defun mpv-canvas--default-url ()
+  "Return a URL to offer: the one at point, else the last one killed."
+  (let ((kill (ignore-errors (string-trim (current-kill 0 t)))))
+    (or (thing-at-point 'url t)
+        (and kill (mpv-canvas--url-p kill) kill))))
+
 ;;;###autoload
 (defun mpv-canvas-open (file)
-  "Play FILE, a file name or URL, in an Emacs buffer."
-  (interactive (list (read-file-name "Play file or URL: ")))
-  (mpv-canvas-play (if (string-match-p "\\`[a-z]+://" file)
-                       file
-                     (expand-file-name file))))
+  "Play FILE in an Emacs buffer.
+In Dired the file at point is the default.  For a URL, use
+`mpv-canvas-open-url'."
+  (interactive
+   (list (read-file-name "Play file: " nil
+                         (and (derived-mode-p 'dired-mode)
+                              (dired-get-filename nil t))
+                         t)))
+  (mpv-canvas-play (if (mpv-canvas--url-p file) file (expand-file-name file))))
+
+;;;###autoload
+(defun mpv-canvas-open-url (url)
+  "Play URL in an Emacs buffer.
+URL is a media file or stream, or a web page with a video on it:
+YouTube and the many other sites yt-dlp supports.  mpv runs yt-dlp for
+those when it is installed, with `mpv-canvas-ytdl-format' and
+`mpv-canvas-ytdl-options'.  The default is the URL at point, else the
+last one killed or copied."
+  (interactive
+   (let ((default (mpv-canvas--default-url)))
+     (list (read-string (if default
+                            (format "Play URL (default %s): " default)
+                          "Play URL: ")
+                        nil nil default))))
+  (let ((url (string-trim url)))
+    (unless (mpv-canvas--url-p url)
+      (user-error "Not a URL: %s" url))
+    (unless (or (executable-find "yt-dlp") (executable-find "youtube-dl"))
+      (message "mpv-canvas: yt-dlp is not installed, so only media URLs play"))
+    (mpv-canvas-play url)))
 
 ;;;; Input
 

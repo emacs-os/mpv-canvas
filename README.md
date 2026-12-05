@@ -9,8 +9,17 @@ libmpv runs inside Emacs and draws each frame straight into an Emacs 32 canvas i
 - To play: a graphical Emacs with canvas images (Emacs 32; they landed in Emacs master in July 2026). The package installs on any Emacs 27.1 or newer; `mpv-canvas-available-p` says whether this Emacs can play, by checking for canvas images rather than a version number, so packages can fall back to an mpv window
 - mpv with libmpv and its headers (the `mpv` package on Arch; `libmpv-dev` on Debian/Ubuntu)
 - A C compiler, `make` and `pkg-config`
+- Optional: [yt-dlp](https://github.com/yt-dlp/yt-dlp), to play videos from YouTube and the many other sites it supports
 
 That is all. The first time you play something, mpv-canvas builds its small C module (`native/mpv-canvas.so`) by itself, and rebuilds it whenever the source changes after an update. There is nothing to run by hand.
+
+> **Known good commit (December 2026):** current Emacs master has a regression on Cairo builds (we hit it on pgtk/Wayland) where canvas images stop updating: frames arrive, but the screen keeps showing a stale snapshot or noise. It came in with commit `c9f0656d475` ("Improve performance when working with large images in Cairo", November 21, 2026), which caches a copy of each image that canvas updates never refresh. Until it is fixed upstream, build master at the commit just before it, which is tested and works with mpv-canvas (and with [embr](https://github.com/emacs-os/embr.el)'s canvas backend):
+>
+> ```sh
+> git checkout 0f36c102a857239f4d04364b64d48f800215bbbe
+> ```
+>
+> Emacs 32 is still in development, and this is exactly the kind of bug that gets fixed long before a release, so expect canvas to work on plain master again well before Emacs 32 ships.
 
 ## Installation
 
@@ -36,7 +45,9 @@ The `:files` list matters: the module is built from `native/`.
 
 ## Usage
 
-`M-x mpv-canvas-open` plays a file or URL in a new buffer. The video fills the window and follows it when you resize or split.
+`M-x mpv-canvas-open` plays a file in a new buffer; in Dired it offers the file at point. The video fills the window and follows it when you resize or split.
+
+`M-x mpv-canvas-open-url` plays a URL: a media file or stream, or a web page with a video on it, such as a YouTube link. It offers the URL at point, or the last one you killed or copied. For web pages mpv runs yt-dlp, when it is installed, so anything yt-dlp can play works here.
 
 In the video buffer, keys and the mouse go to mpv, so its default bindings apply:
 
@@ -76,6 +87,15 @@ That is the default (`'auto`) wherever mpv-canvas can play, and jellyfin-emms-mp
 | `mpv-canvas-options` | `(("hwdec" . "auto-copy"))` | Extra mpv options as `(NAME . VALUE)` strings, like `--NAME=VALUE` on mpv's command line |
 | `mpv-canvas-mouse-bindings` | right-click pause, wheel volume | mpv commands for mouse keys, as `(MPV-KEY . MPV-COMMAND)`; `nil` leaves the mouse to mpv's defaults and your input.conf |
 | `mpv-canvas-kill-buffer-on-exit` | `t` | Close the video buffer when playback ends |
+| `mpv-canvas-ytdl-format` | `"bestvideo[height<=?1080]+bestaudio/best"` | yt-dlp format for web videos; frames are drawn in software, so it stops at 1080p. Wins over `ytdl-format` in mpv.conf; `nil` uses mpv.conf's, or mpv's default |
+| `mpv-canvas-ytdl-options` | `nil` | Options for yt-dlp as `(OPTION . VALUE)` strings, each passed as `--OPTION=VALUE` (or `--OPTION` when VALUE is `""`) |
+
+For example, to use your browser's YouTube login and English subtitles:
+
+```elisp
+(setq mpv-canvas-ytdl-options '(("cookies-from-browser" . "firefox")
+                                ("sub-langs" . "en.*")))
+```
 
 ## For programs
 
@@ -95,8 +115,9 @@ mpv options such as `input-ipc-server` work as usual, so code that already talks
 - **"needs a graphical Emacs 32 or newer with canvas images"**: run a graphical Emacs built from master (for example `emacs-git` on Arch).
 - **"libmpv not found by pkg-config"**: install mpv's development files.
 - **The build failed**: the `*mpv-canvas-build*` buffer has the compiler output.
+- **"could not play ..."**: mpv could not open it. For a web page, check that yt-dlp is installed and up to date (`yt-dlp -U`, or your package manager), and that `yt-dlp URL` works in a shell; sites change often and yt-dlp follows them.
 - **"loaded module is version X, need Y; restart Emacs"**: Emacs cannot unload a module, so after an update that changed the module, restart Emacs once.
-- **The picture freezes or shows noise on pgtk/Wayland**: this is the Emacs master canvas regression on Cairo builds described in [embr's README](https://github.com/emacs-os/embr.el#native-canvas-rendering-emacs-32). Build Emacs from the known good commit listed there.
+- **The picture freezes or shows noise on pgtk/Wayland**: this is the Emacs master canvas regression on Cairo builds; build Emacs at the known good commit under [Requirements](#requirements).
 
 ## How it works
 
